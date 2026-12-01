@@ -731,7 +731,6 @@ def _run_game_media_downloads():
         finally:
             _web_game_media_queue.task_done()
 
-
 class _ClientWriter(io.BufferedIOBase):
     """Envoie par morceaux : sendall() applique le délai à toute la réponse, ce qui couperait les clients lents."""
     

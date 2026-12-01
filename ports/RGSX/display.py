@@ -3255,6 +3255,12 @@ def draw_history_list(screen):
         elif status == "Canceled":
             status_text = _("history_status_canceled")
             status_text = str(status_text or "")
+        elif status == "Queued":
+            status_text = _("download_queued")
+            status_text = str(status_text or "")
+        elif status == "Converting":
+            status_text = _("web_history_status_converting")
+            status_text = str(status_text or "")
         else:
             status_text = str(status or "")
 
