@@ -1,6 +1,7 @@
 from pathlib import Path
 import errno
 import collections
+import filecmp
 import io
 import shutil
 import requests  # type: ignore
@@ -1520,6 +1521,8 @@ def _toggle_darkos_web_service(enable: bool):
                 f"User={getpass.getuser()}\n"
                 f"WorkingDirectory={config.APP_FOLDER}\n"
                 f"Environment=PYTHONPATH={os.path.join(config.APP_FOLDER, 'vendor_darkos')}\n"
+                # Without the device app around, the service owns the downloads a restart interrupted
+                "Environment=RGSX_HEADLESS=1\n"
                 f"ExecStart={sys.executable or '/usr/bin/python3'} {os.path.join(config.APP_FOLDER, 'rgsx_web.py')}\n"
                 "Restart=on-failure\n"
                 "RestartSec=10\n"
@@ -2381,6 +2384,7 @@ def load_sources(
                 "platform_name": entry.get("platform_name", ""),
                 "source": entry.get("source", ""),
                 "folder": local_platform_folder(entry.get("folder", "")),
+                "catalog_folder": entry.get("folder", ""),
                 "platform_image": entry.get("platform_image", ""),
                 "screenscraper_system_id": entry.get("screenscraper_system_id"),
             }
@@ -2882,6 +2886,55 @@ def _capture_directories_before_extraction(dest_dir):
     except Exception:
         return set()
 
+_extraction_folder_locks = {}
+_extraction_folder_locks_guard = threading.Lock()
+
+def _one_extraction_per_folder(extract):
+    # Un dossier à la fois : la liste "déjà présent" doit voir ce qu'une autre extraction vient d'écrire
+    def run(archive_path, dest_dir, url):
+        with _extraction_folder_locks_guard:
+            lock = _extraction_folder_locks.setdefault(os.path.abspath(dest_dir), threading.RLock())
+        with lock:
+            return extract(archive_path, dest_dir, url)
+    return run
+
+def _shelve_other_releases(archive_path, dest_dir, members, before_items):
+    """A merged archive holds every release of one game: keep the one asked for.
+
+    The archive is named after that release, so the member with the same name is it. Other
+    members with the same extension and a (Region) style name go to ROMs/.duplicates/<system>/.
+    Discs, updates and anything not named like a dump (setup.exe beside game.exe) stay put, and
+    so does a release already in the folder before this archive: it was asked for earlier.
+    """
+    wanted = os.path.splitext(os.path.basename(archive_path))[0]
+    top = [m for m in members if "/" not in m and "\\" not in m]
+    release = lambda stem: re.sub(r"\s*\(Track \d+\)", "", stem, flags=re.I)
+    suffixes = {os.path.splitext(m)[1].lower() for m in top if release(os.path.splitext(m)[0]) == wanted}
+    if " (" not in wanted or not suffixes:
+        return
+    parent, system = os.path.split(os.path.normpath(dest_dir))
+    shelf = os.path.join(parent, ".duplicates", system)
+    for member in top:
+        stem, suffix = os.path.splitext(member)
+        if member in before_items or release(stem) == wanted or suffix.lower() not in suffixes or " (" not in stem:
+            continue
+        if re.search(r"\([^)]*\b(?:Disc|Disk|Disque|Side|CD|Tape|Part|File|Vol|Volume|Cart|Card|Update|DLC|Patch)[\s.\d)]", stem, re.I):
+            continue
+        source = os.path.join(dest_dir, member)
+        if os.path.isfile(source):
+            target = os.path.join(shelf, member)
+            # Le jeu est déjà extrait : un dossier parent en lecture seule ou un autre volume ne doit pas le faire échouer
+            try:
+                os.makedirs(shelf, exist_ok=True)
+                if os.path.exists(target) and not filecmp.cmp(source, target, shallow=False):
+                    logger.warning(f"{member} laissé en place: une copie différente est déjà dans {shelf}")
+                    continue
+                os.replace(source, target)
+                logger.info(f"Autre version de {wanted} rangée dans {shelf}: {member}")
+            except OSError as e:
+                logger.warning(f"{member} laissé en place: {e}")
+
+
 def _capture_all_items_before_extraction(dest_dir):
     """Capture tous les éléments (fichiers et dossiers) existants avant extraction pour DOS."""
     try:
@@ -2993,6 +3046,7 @@ def _check_room_for_extraction(dest_dir, members):
     has_space, message = _ensure_sufficient_disk_space(dest_dir, required)
     return None if has_space else message
 
+@_one_extraction_per_folder
 def extract_zip(zip_path, dest_dir, url):
     """Extrait le contenu du fichier ZIP dans le dossier cible avec un suivi progressif de la progression."""
     logger.debug(f"Extraction de {zip_path} dans {dest_dir}")
@@ -3139,6 +3193,8 @@ def extract_zip(zip_path, dest_dir, url):
                     raise
 
         extraction_done = True
+
+        _shelve_other_releases(zip_path, dest_dir, [info.filename for info in files_to_extract], before_items)
 
         # Gestion plateformes spéciales
         success, error_msg = _handle_special_platforms(dest_dir, zip_path, before_dirs, iso_before, url, before_items)
@@ -3300,6 +3356,7 @@ def extract_rar(rar_path, dest_dir, url):
                 logger.error(f"Erreur lors de la suppression de {rar_path}: {str(e)}")
 
 
+@_one_extraction_per_folder
 def extract_7z(archive_path, dest_dir, url):
     """Extrait le contenu d'un fichier 7z dans le dossier cible."""
     try:
@@ -3322,6 +3379,7 @@ def extract_7z(archive_path, dest_dir, url):
         # Calcul taille totale via 7z l -slt (best effort)
         total_size = 0
         listed_files = []
+        members = []
         try:
             list_cmd = [seven_z_cmd, "l", "-slt", archive_path]
             result = subprocess.run(list_cmd, capture_output=True, text=True)
@@ -3331,6 +3389,8 @@ def extract_7z(archive_path, dest_dir, url):
                 is_dir = False
                 for line in result.stdout.splitlines():
                     line = line.strip()
+                    if line.startswith("Path = "):
+                        members.append(line[7:])
                     if not line:
                         if current_size is not None and not is_dir:
                             total_size += current_size
@@ -3376,6 +3436,20 @@ def extract_7z(archive_path, dest_dir, url):
         if result.returncode > 1:
             error_msg = result.stderr.strip() or f"Erreur extraction 7z (code {result.returncode})"
             logger.error(error_msg)
+            # Un jeu à moitié extrait passerait pour un jeu présent
+            dest_root = os.path.abspath(dest_dir)
+            for name, size in listed_files:
+                file_path = os.path.abspath(os.path.join(dest_root, name))
+                if name.replace("\\", "/").split("/")[0] in before_items or not file_path.startswith(dest_root + os.sep):
+                    continue
+                try:
+                    os.remove(file_path)
+                    parent_dir = os.path.dirname(file_path)
+                    while parent_dir != dest_root:
+                        os.rmdir(parent_dir)
+                        parent_dir = os.path.dirname(parent_dir)
+                except OSError:
+                    pass
             # Comme pour RAR : gardée, une nouvelle tentative la verrait comme "déjà présente" sans l'extraire.
             try:
                 os.remove(archive_path)
@@ -3384,6 +3458,8 @@ def extract_7z(archive_path, dest_dir, url):
             return False, error_msg
         if result.returncode != 0:
             logger.warning(f"7z a retourné un avertissement (code {result.returncode}): {result.stderr}")
+
+        _shelve_other_releases(archive_path, dest_dir, members, before_items)
 
         # Gestion plateformes spéciales
         success, error_msg = _handle_special_platforms(dest_dir, archive_path, before_dirs, iso_before, url, before_items)
@@ -4664,6 +4740,33 @@ def find_matching_files(base_path, filename):
     return [(actual_filename, actual_path) for _, actual_filename, actual_path in matches]
 
 
+def _is_file_of_entry(actual_filename, entry):
+    """Loose matches ignore tags: another region or a save file sharing the name is not this download's file."""
+    names = [entry.get("game_name"), entry.get("local_filename"), entry.get("local_path")]
+    stems = {os.path.splitext(Path(sanitize_filename(os.path.basename(str(name)))).name)[0] for name in names if name}
+    existing_stem, extension = os.path.splitext(actual_filename)
+    # Les sauvegardes portent le nom du jeu (.srm, .state1, .sav...) : hors du fichier téléchargé, seul un type de ROM de la console compte.
+    if (actual_filename != sanitize_filename(os.path.basename(str(entry.get("game_name") or "")))
+            and extension.lower() not in ('.zip', '.7z', '.rar')
+            and not any(system["folder"] == _get_dest_folder_name(entry.get("platform", "")) and extension.lower() in system["extensions"] for system in load_extensions_json())):
+        return False
+    # Les disques d'une archive extraite portent le nom de l'archive suivi de leur numéro.
+    base_stem = re.sub(r"\s*\((dis[ck]|cd|track)\s*\d+[^)]*\)", "", existing_stem, flags=re.I)
+    return existing_stem in stems or base_stem in stems
+
+
+def file_to_delete(matches, entry):
+    """Which of the loose matches is really this download: another region or a save file must never be deleted."""
+    # Le fichier enregistré au téléchargement peut porter un nom imposé par la source et ne pas figurer dans les correspondances
+    local_path = str(entry.get("local_path") or "")
+    if os.path.isfile(local_path):
+        matches = [(os.path.basename(local_path), local_path), *matches]
+    for actual_filename, actual_path in matches:
+        if _is_file_of_entry(actual_filename, entry):
+            return actual_path
+    return None
+
+
 def get_existing_history_matches(entry):
     """Return persisted moved paths that still exist for a history entry."""
     if not isinstance(entry, dict):
@@ -4752,6 +4855,10 @@ def remember_history_local_match(entry, actual_filename, actual_path):
     absolute_path = os.path.abspath(str(actual_path))
     filename = actual_filename or os.path.basename(absolute_path)
     changed = False
+
+    # Mémorisée, une autre région deviendrait le fichier de cette ligne, et Supprimer l'effacerait
+    if not _is_file_of_entry(filename, entry):
+        return False
 
     if entry.get("local_path") != absolute_path:
         entry["local_path"] = absolute_path

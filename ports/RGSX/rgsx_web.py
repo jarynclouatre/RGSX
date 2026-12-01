@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-from http.server import HTTPServer, BaseHTTPRequestHandler
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 import json
 import urllib.parse
 import urllib.request
@@ -8,6 +8,7 @@ import os
 import sys
 import logging
 import time
+import io
 import threading
 import asyncio
 import shutil
@@ -18,13 +19,15 @@ import copy
 import hashlib
 import mimetypes
 import queue
+import signal
 from datetime import datetime, timezone
 from email.utils import formatdate, parsedate_to_datetime
 import config
+import top_games
 from history import load_history, save_history, clear_history, history_lock, reload_history
 from language import load_language
-from network import download_rom, download_from_1fichier, progress_queues
 from utils import queue_interrupted_downloads, load_sources, load_games, get_clean_display_name, format_game_size, parse_torrent_download_url, request_torrent_manifest_refresh, _resolve_platform_image_path, get_platform_image_payload
+from network import download_rom, download_from_1fichier, progress_queues, shutdown_downloads
 from pathlib import Path
 from rgsx_settings import get_language
 from config import Game
@@ -80,6 +83,14 @@ games_cache = {}
 
 watchdog_observer = None
 watchdog_started = False
+
+
+class _TerminationRequested(BaseException):
+    """Sort de serve_forever même au milieu d'une requête (BaseException : handle_error ne l'attrape pas)."""
+
+
+def _handle_sigterm(_signum, _frame):
+    raise _TerminationRequested()
 
 
 def _now_utc() -> datetime:
@@ -252,6 +263,28 @@ def get_translation(key, default=None):
 # Fonction pour normaliser les tailles de fichier
 def normalize_size(size_str):
     return format_game_size(size_str) or None
+
+
+def prepare_top_options(options: list) -> None:
+    for option in options:
+        option['size'] = normalize_size(option['size'])
+        del option['url']
+
+
+def get_visible_platform_names() -> set:
+    """Platforms the user has not hidden, whose ROM folder exists when that setting applies."""
+    from rgsx_settings import load_rgsx_settings, get_show_unsupported_platforms
+    platforms, _, _ = get_cached_sources()
+    settings = load_rgsx_settings()
+    hidden = {name for name, is_hidden in getattr(config, 'filter_platforms_selection', None) or [] if is_hidden}
+    # The device app saves its choices here, and it is a separate process.
+    hidden.update(settings.get('hidden_platforms', []))
+    if not get_show_unsupported_platforms(settings):
+        for platform in platforms:
+            folder = platform.get('folder', '')
+            if folder and not os.path.isdir(os.path.join(config.ROMS_FOLDER, folder)):
+                hidden.add(platform.get('platform_name', ''))
+    return {platform.get('platform_name', '') for platform in platforms} - hidden
 
 
 # Configuration logging - Enregistrer dans rgsx_web.log
@@ -699,8 +732,62 @@ def _run_game_media_downloads():
             _web_game_media_queue.task_done()
 
 
+class _ClientWriter(io.BufferedIOBase):
+    """Envoie par morceaux : sendall() applique le délai à toute la réponse, ce qui couperait les clients lents."""
+    
+    def __init__(self, connection):
+        self._connection = connection
+    
+    def writable(self):
+        return True
+    
+    def write(self, data):
+        view = memoryview(data)
+        try:
+            for start in range(0, len(view), 65536):
+                self._connection.sendall(view[start:start + 65536])
+        except socket.timeout:
+            # Le message d'erreur qui suit ne doit pas attendre à son tour ce client arrêté
+            self._connection.shutdown(socket.SHUT_RDWR)
+            raise
+        return len(view)
+
+
+# Les routes partagent l'état de l'application : une seule à la fois. Lire le corps et envoyer la réponse se fait hors du verrou.
+_routes_lock = threading.Lock()
+
+
 class RGSXHandler(BaseHTTPRequestHandler):
     """Handler HTTP pour les requêtes RGSX"""
+    
+    # Libère le thread d'un client muet ou arrêté en route
+    timeout = 10
+    
+    def setup(self):
+        super().setup()
+        self.wfile = _ClientWriter(self.connection)
+    
+    def _one_at_a_time(self, handle_route, body_length=0):
+        # La route ne doit jamais attendre le client en tenant le verrou
+        self.rfile = io.BytesIO(self.rfile.read(body_length) if body_length > 0 else b'')
+        client = self.wfile
+        self.wfile = io.BytesIO()
+        try:
+            with _routes_lock:
+                handle_route()
+        finally:
+            response, self.wfile = self.wfile.getvalue(), client
+            self.wfile.write(response)
+    
+    def do_GET(self):
+        self._one_at_a_time(self._handle_get)
+    
+    def do_POST(self):
+        try:
+            length = int(self.headers.get('Content-Length', 0))
+        except ValueError:
+            length = 0
+        self._one_at_a_time(self._handle_post, length)
     
     def log_message(self, format, *args):
         """Override pour logger proprement (désactivé pour réduire verbosité)"""
@@ -886,7 +973,7 @@ class RGSXHandler(BaseHTTPRequestHandler):
         self._set_headers(mime_type, status=200, etag=etag, last_modified=last_modified, extra_headers=cache_headers)
         self.wfile.write(data)
     
-    def do_GET(self):
+    def _handle_get(self):
         """Traite les requêtes GET"""
         # Parser l'URL
         parsed_path = urllib.parse.urlparse(self.path)
@@ -902,7 +989,7 @@ class RGSXHandler(BaseHTTPRequestHandler):
                 return
 
             # Route: Page d'accueil (avec ou sans paramètres pour navigation)
-            if path == '/' or path == '/index.html' or path.startswith('/platform/') or path in ['/downloads', '/history', '/settings', '/scrap']:
+            if path == '/' or path == '/index.html' or path.startswith('/platform/') or path.startswith('/top/') or path in ['/top', '/downloads', '/queue', '/history', '/settings', '/scrap']:
                 self._send_html(self._get_index_html())
             
             # Route: API - Liste des plateformes
@@ -920,6 +1007,8 @@ class RGSXHandler(BaseHTTPRequestHandler):
                 from rgsx_settings import load_rgsx_settings, get_show_unsupported_platforms
                 settings = load_rgsx_settings()
                 show_unsupported = get_show_unsupported_platforms(settings)
+                # L'app sur l'appareil enregistre ses choix dans les settings : c'est un autre processus
+                hidden_platforms.update(settings.get('hidden_platforms', []))
 
                 if not show_unsupported:
                     # Masquer les plateformes dont le dossier ROM n'existe pas
@@ -950,6 +1039,38 @@ class RGSXHandler(BaseHTTPRequestHandler):
 
                 self._send_json(response_payload, etag=response_etag, last_modified=source_last_modified)
             
+            # Route: API - Top games
+            elif path == '/api/top':
+                self._send_json({
+                    'success': True,
+                    'built': top_games.built_date(),
+                    'systems': top_games.list_systems(get_visible_platform_names())
+                })
+
+            elif path.startswith('/api/top/'):
+                folder = urllib.parse.unquote(path.split('/api/top/')[-1])
+                visible = get_visible_platform_names()
+                search_title = urllib.parse.parse_qs(parsed_path.query).get('search', [''])[0]
+                if search_title:
+                    options = top_games.search_console(folder, search_title, visible)
+                    prepare_top_options(options)
+                    self._send_json({'success': True, 'options': options})
+                    return
+                system = next((s for s in top_games.list_systems(visible) if s['folder'] == folder), None)
+                games = top_games.get_list(folder, visible) if system else None
+                if games is None:
+                    self._send_json({'success': False, 'error': 'No list for this console'}, status=404)
+                    return
+                for game in games:
+                    prepare_top_options(game['options'])
+                self._send_json({
+                    'success': True,
+                    'folder': folder,
+                    'name': system['name'],
+                    'built': top_games.built_date(),
+                    'games': games
+                })
+
             # Route: API - Recherche universelle (systèmes + jeux)
             elif path == '/api/search':
                 try:
@@ -978,6 +1099,7 @@ class RGSXHandler(BaseHTTPRequestHandler):
                     from rgsx_settings import load_rgsx_settings, get_show_unsupported_platforms
                     settings = load_rgsx_settings()
                     show_unsupported = get_show_unsupported_platforms(settings)
+                    hidden_platforms.update(settings.get('hidden_platforms', []))
                     
                     if not show_unsupported:
                         # Masquer les plateformes dont le dossier ROM n'existe pas
@@ -1418,7 +1540,7 @@ class RGSXHandler(BaseHTTPRequestHandler):
         thread = threading.Thread(target=run_download, daemon=True)
         thread.start()
     
-    def do_POST(self):
+    def _handle_post(self):
         """Traite les requêtes POST"""
         parsed_path = urllib.parse.urlparse(self.path)
         path = parsed_path.path
@@ -1847,23 +1969,43 @@ class RGSXHandler(BaseHTTPRequestHandler):
                     return
                 
                 try:
-                    from network import request_cancel
+                    from network import request_cancel, cancel_events
                     
                     # Trouver le task_id correspondant à l'URL dans l'historique
                     history = load_history() or []
                     task_id = None
                     cancel_success = False
+                    refusal = 'web_cancel_not_running'
                     
                     for entry in history:
-                        if entry.get('url') == url and entry.get('status') in ['Downloading', 'Téléchargement', 'Downloading', 'Connecting']:
-                            # Mettre à jour le statut dans l'historique
-                            entry['status'] = 'Canceled'
-                            entry['progress'] = 0
-                            entry['message'] = get_translation('web_download_canceled')
-                            
-                            # Récupérer le task_id depuis l'entrée (il a été sauvegardé lors du démarrage du téléchargement)
-                            task_id = entry.get('task_id')
+                        if entry.get('url') == url and entry.get('status') in ['Downloading', 'Téléchargement', 'Downloading', 'Connecting', 'Extracting']:
+                            row_task_id = entry.get('task_id')
+                            running_here = row_task_id in cancel_events
+                            # L'app de l'appareil est un autre processus : ses cancel_events ne sont pas accessibles d'ici.
+                            # Sous dArkOS, le service web est headless mais l'app peut tourner à côté
+                            if not running_here and (not config.HEADLESS or config.IS_DARKOS) and not str(row_task_id).startswith('web_'):
+                                refusal = 'web_cancel_on_device'
+                            # L'extraction ne s'interrompt pas : le jeu finirait installé sous le statut "Canceled"
+                            elif running_here and entry.get('status') == 'Extracting':
+                                refusal = 'web_cancel_unpacking'
+                            else:
+                                refusal = None
+                                # Mettre à jour le statut dans l'historique
+                                entry['status'] = 'Canceled'
+                                entry['progress'] = 0
+                                entry['message'] = get_translation('web_download_canceled')
+                                
+                                # Récupérer le task_id depuis l'entrée (il a été sauvegardé lors du démarrage du téléchargement)
+                                task_id = row_task_id
                             break
+                    
+                    if refusal:
+                        logger.warning(f"Annulation refusée pour {url}: {refusal}")
+                        self._send_json({
+                            'success': False,
+                            'error': get_translation(refusal)
+                        }, status=409)
+                        return
                     
                     if task_id:
                         # Le thread écrit son statut final depuis config.history : sans ceci, "Canceled" devient "Erreur"
@@ -2504,6 +2646,7 @@ DO NOT share this file publicly as it may contain sensitive information.
         """Retourne la page HTML d'accueil"""
         css_version = self._asset_version('css/app.css')
         js_version = self._asset_version('js/app.js')
+        top_js_version = self._asset_version('js/top-games.js')
         html = '''
 <!DOCTYPE html>
 <html lang="fr">
@@ -2550,6 +2693,7 @@ DO NOT share this file publicly as it may contain sensitive information.
             <!-- Navigation mobile avec icônes uniquement -->
             <nav class="mobile-tabs" role="navigation" aria-label="Main navigation (mobile)">
                 <button class="mobile-tab active" data-tab="platforms" onclick="showTab('platforms')" data-translate-title="web_tooltip_platforms" title="Platforms list" aria-current="page">🎮</button>
+                <button class="mobile-tab" data-tab="top" onclick="showTab('top')" data-translate-title="web_tab_top" title="Top Games">🏆</button>
                 <button class="mobile-tab" data-tab="downloads" onclick="showTab('downloads')" data-translate-title="web_tooltip_downloads" title="Downloads">⬇️</button>
                 <button class="mobile-tab" data-tab="queue" onclick="showTab('queue')" data-translate-title="web_tooltip_queue" title="Queue">📋</button>
                 <button class="mobile-tab" data-tab="scrap" onclick="showTab('scrap')" data-translate-title="web_tooltip_scrap" title="Scrap">🖼️</button>
@@ -2562,6 +2706,7 @@ DO NOT share this file publicly as it may contain sensitive information.
         
         <nav class="tabs" role="navigation" aria-label="Main navigation (desktop)">
             <button class="tab active" data-tab="platforms" onclick="showTab('platforms')" aria-current="page">🎮 <span data-translate="web_tab_platforms">Platforms List</span></button>
+            <button class="tab" data-tab="top" onclick="showTab('top')">🏆 <span data-translate="web_tab_top">Top Games</span></button>
             <button class="tab" data-tab="downloads" onclick="showTab('downloads')">⬇️ <span data-translate="web_tab_downloads">Downloads</span></button>
             <button class="tab" data-tab="queue" onclick="showTab('queue')">📋 <span data-translate="web_tab_queue">Queue</span></button>
             <button class="tab" data-tab="scrap" onclick="showTab('scrap')">🖼️ <span data-translate="web_tab_scrap">Scrap</span></button>
@@ -2573,6 +2718,7 @@ DO NOT share this file publicly as it may contain sensitive information.
         
         <main class="content" id="main-content" role="main">
             <div id="platforms-content" role="region" aria-label="Platforms section"></div>
+            <div id="top-content" style="display:none;" role="region" aria-label="Top games section"></div>
             <div id="downloads-content" style="display:none;" role="region" aria-label="Downloads section"></div>
             <div id="queue-content" style="display:none;" role="region" aria-label="Queue section"></div>
             <div id="scrap-content" style="display:none;" role="region" aria-label="Media scraping section"></div>
@@ -2582,6 +2728,7 @@ DO NOT share this file publicly as it may contain sensitive information.
     </div>
     
     <script src="/static/js/accessibility.js?v=__JS_VERSION__" defer></script>
+    <script src="/static/js/top-games.js?v=__TOP_JS_VERSION__" defer></script>
     <script src="/static/js/app.js?v=__JS_VERSION__" defer></script>
     
     <!-- Region Priority Configuration Modal -->
@@ -2600,7 +2747,7 @@ DO NOT share this file publicly as it may contain sensitive information.
         '''
         return (html
                 .replace('__CSS_VERSION__', css_version)
-                .replace('__JS_VERSION__', js_version)
+                .replace('__JS_VERSION__', js_version).replace('__TOP_JS_VERSION__', top_js_version)
                 .replace('{version}', config.app_version))
 
 
@@ -2609,7 +2756,7 @@ def run_server(host='0.0.0.0', port=5000):
     server_address = (host, port)
     
     # Créer une classe HTTPServer personnalisée qui réutilise le port
-    class ReuseAddrHTTPServer(HTTPServer):
+    class ReuseAddrHTTPServer(ThreadingHTTPServer):
         allow_reuse_address = True
     
     # Tuer les processus existants utilisant le port (plateforme spécifique)
@@ -2695,13 +2842,16 @@ def run_server(host='0.0.0.0', port=5000):
     for handler in logging.root.handlers:
         handler.flush()
     
+    # docker stop envoie SIGTERM : sans handler, un processus PID 1 l'ignore et se fait tuer après le délai
+    signal.signal(signal.SIGTERM, _handle_sigterm)
     try:
         httpd.serve_forever()
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, _TerminationRequested):
         logger.info("\n🛑 Arrêt du serveur...")
         for handler in logging.root.handlers:
             handler.flush()
-        httpd.shutdown()
+        shutdown_downloads()
+        httpd.server_close()
         logger.info("✅ Serveur arrêté proprement")
         for handler in logging.root.handlers:
             handler.flush()

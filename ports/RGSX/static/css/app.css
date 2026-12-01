@@ -13,6 +13,7 @@ body {
     border-radius: 16px;
     box-shadow: 0 20px 60px rgba(0,0,0,0.3);
     overflow: hidden;
+    overflow: clip; /* hidden empêche le champ de recherche de rester collé en haut */
 }
 header {
     background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
@@ -558,7 +559,7 @@ header p { opacity: 0.9; font-size: 1.1em; }
     transition: background 0.2s;
 }
 .game-item:hover { background: #f0f0f0; }
-.game-name { font-weight: 500; min-width: 0; }
+.game-name { font-weight: 500; min-width: 0; overflow-wrap: anywhere; }
 .download-btn-group {
     display: flex;
     justify-content: flex-end;
@@ -915,6 +916,7 @@ header p { opacity: 0.9; font-size: 1.1em; }
     border-left: 4px solid #667eea;
 }
 .info-item strong { display: block; margin-bottom: 5px; color: #667eea; }
+.info-item, .history-item { overflow-wrap: anywhere; }
 
 .media-scrap { color: #172033; }
 .media-scrap h2 { margin-top: 0; margin-bottom: 16px; }
@@ -1310,4 +1312,57 @@ details[open] summary {
 }
 details summary:hover {
     opacity: 0.9;
+}
+
+/* Top games */
+.top-credit { color: #666; font-size: 0.85em; margin: 4px 0 14px; }
+.top-game { background: #f9f9f9; border-radius: 8px; margin-bottom: 8px; }
+.top-row {
+    display: grid;
+    grid-template-columns: 2.4em minmax(0, 1fr) auto;
+    gap: 10px;
+    align-items: center;
+    width: 100%;
+    min-height: 48px;
+    padding: 10px 12px;
+    background: none;
+    border: 0;
+    color: inherit;
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+}
+.top-rank { color: #666; font-weight: 700; text-align: right; }
+.top-title { font-weight: 500; min-width: 0; overflow-wrap: anywhere; }
+.top-title small, .top-option-name small { display: block; color: #666; font-weight: 400; }
+.top-game-missing .top-rank, .top-game-missing .top-title { color: #767676; }
+.top-row:hover { background: rgba(0, 0, 0, 0.03); }
+.top-chip { padding: 3px 8px; border-radius: 10px; font-size: 0.78em; font-weight: 600; white-space: nowrap; }
+.top-chip-owned { background: #28a745; color: #fff; }
+.top-chip-downloaded { background: #fff3cd; color: #664d03; }
+.top-chip-missing { background: #e9ecef; color: #555; }
+.top-options { display: none; padding: 0 12px 10px; }
+.top-game.open .top-options { display: block; }
+.top-option {
+    display: flex;
+    gap: 10px;
+    align-items: center;
+    justify-content: space-between;
+    padding: 8px 0;
+    border-top: 1px solid #e6e6e6;
+}
+.top-option[hidden] { display: none; }
+.top-option-name { min-width: 0; overflow-wrap: anywhere; font-size: 0.92em; }
+.top-option .download-btn-group { display: flex; gap: 4px; flex-shrink: 0; }
+.top-note { color: #666; font-size: 0.9em; padding: 4px 0 8px; }
+.top-more {
+    width: 100%;
+    margin-top: 6px;
+    padding: 10px;
+    background: none;
+    border: 1px solid #ccc;
+    border-radius: 6px;
+    color: inherit;
+    font: inherit;
+    cursor: pointer;
 }

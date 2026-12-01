@@ -7,7 +7,7 @@ import os
 import shutil
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, Iterator
 
 from sqlite_compat import sqlite3
 
@@ -630,6 +630,24 @@ def list_games(platform_name: str, db_path: str | os.PathLike[str] | None = None
             (platform_name,),
         ).fetchall()
     return [dict(row) for row in rows]
+
+
+def iter_games_in_folder(folder: str, db_path: str | os.PathLike[str] | None = None) -> Iterator[sqlite3.Row]:
+    """Rows of every source of one console, without holding them all in memory."""
+    initialize_database(db_path)
+    with connect(db_path) as connection:
+        yield from connection.execute(
+            """SELECT p.platform_name, g.name, g.url, g.size, g.size_bytes
+                 FROM games g JOIN platforms p ON p.id = g.platform_id
+                WHERE p.folder = ? ORDER BY p.sort_order, g.sort_order, g.id""",
+            (folder,),
+        )
+
+
+def count_downloaded_games(db_path: str | os.PathLike[str] | None = None) -> int:
+    initialize_database(db_path)
+    with connect(db_path) as connection:
+        return int(connection.execute("SELECT COUNT(*) FROM downloaded_games").fetchone()[0])
 
 
 def count_games(platform_name: str, db_path: str | os.PathLike[str] | None = None) -> int:

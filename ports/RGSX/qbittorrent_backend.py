@@ -1119,7 +1119,8 @@ def stop_seed(task_id: str | None = None, original_history_url: str | None = Non
     if not (_wait_for_webui(session, _base_url, timeout=5) and _login(session, _base_url, [])):
         _cleanup_hash_state_if_unused(torrent_hash)
         return False
-    info = _torrent_info_by_tag(session, tag)
+    # Dans un pack partagé, seul le premier téléchargement a posé son tag sur le torrent
+    info = _torrent_info_by_hash(session, torrent_hash) if torrent_hash else _torrent_info_by_tag(session, tag)
     if info is None:
         _cleanup_hash_state_if_unused(torrent_hash)
         return entry is not None
@@ -1216,6 +1217,7 @@ def download_torrent_via_qbittorrent(
         if progress_queue is not None:
             progress_queue.put((task_id, 0, reported_total_size, 0.0, 0, 0, "qbt_searching_peers"))
 
+        missing_polls = 0
         while True:
             if cancel_ev is not None and cancel_ev.is_set():
                 if registered_download_reference:
@@ -1262,8 +1264,13 @@ def download_torrent_via_qbittorrent(
 
             info = _torrent_info_by_hash(session, torrent_hash)
             if info is None:
+                # Retiré pendant l'ajout, par la fin d'un autre téléchargement du même pack : sans ça, attente sans fin
+                missing_polls += 1
+                if missing_polls >= 30:
+                    raise RuntimeError("qBittorrent: torrent disparu")
                 time.sleep(1.0)
                 continue
+            missing_polls = 0
 
             state = str(info.get("state") or "")
             file_entries = _torrent_files(session, torrent_hash)
@@ -1331,11 +1338,9 @@ def download_torrent_via_qbittorrent(
                     "original_history_url": original_history_url,
                 })
                 registered_download_reference = False
-                if original_history_url:
-                    threading.Thread(
-                        target=_seed_status_worker, args=(task_id, session),
-                        name=f"qbt-seed-{task_id}", daemon=True,
-                    ).start()
+                # Pas de partage après le téléchargement : dest_path est son propre lien ou sa
+                # propre copie, supprimer le torrent et ses fichiers laisse donc le jeu en place.
+                stop_seed(task_id, original_history_url)
                 final_size = os.path.getsize(dest_path)
                 progress_queue.put((task_id, final_size, max(reported_total_size, final_size), 0.0))
                 return True, _("network_download_ok").format(os.path.basename(dest_path))

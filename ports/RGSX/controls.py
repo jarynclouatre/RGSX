@@ -9,6 +9,7 @@ import threading
 import logging
 import config
 import catalog_sync
+import top_games_screen
 from config import REPEAT_DELAY, REPEAT_INTERVAL, REPEAT_ACTION_DEBOUNCE, CONTROLS_CONFIG_PATH, Game
 from display import draw_validation_transition, show_toast, SCREENSCRAPER_KEYBOARD_LAYOUT
 from network import download_rom, download_from_1fichier, is_1fichier_url, request_cancel, cleanup_torrent_temp, stop_active_seeder, progress_queues
@@ -16,7 +17,7 @@ from utils import (
     load_games, clear_games_cache, check_extension_before_download, is_extension_supported,
     load_extensions_json, play_random_music, sanitize_filename,
     save_music_config, load_api_keys, _get_dest_folder_name,
-    extract_zip, extract_rar, extract_7z, find_file_with_or_without_extension, find_matching_files, toggle_web_service_at_boot, check_web_service_status,
+    extract_zip, extract_rar, extract_7z, find_file_with_or_without_extension, find_matching_files, file_to_delete, toggle_web_service_at_boot, check_web_service_status,
     restart_application, generate_support_zip, load_sources,
     ensure_download_provider_keys, missing_all_provider_keys, build_provider_paths_string,
     start_connection_status_check, get_clean_display_name, get_existing_history_matches, remember_history_local_match,
@@ -28,7 +29,7 @@ from utils import (
     sort_games_list,
 )
 from history import load_history, clear_history, add_to_history, save_history, scan_roms_for_downloaded_games, reload_history, history_lock
-from language import _, get_available_languages, set_language  
+from language import _, get_available_languages, get_language_name, set_language  
 from rgsx_settings import (
     DISPLAY_GRID_LAYOUTS, get_allow_unknown_extensions, set_display_grid, get_font_family, set_font_family,
     get_show_unsupported_platforms, set_show_unsupported_platforms,
@@ -381,6 +382,8 @@ def _open_platform_source(screen, source_index: int) -> bool:
 
     config.current_platform = platform_index
     config.games = load_games(platform_id)
+    config.search_mode = False
+    config.search_query = ""
 
     # Apply saved filters automatically if any
     if config.game_filter_obj and config.game_filter_obj.is_active():
@@ -402,6 +405,24 @@ def _open_platform_source(screen, source_index: int) -> bool:
     config.needs_redraw = True
     logger.debug(f"Navigation vers les jeux de {platform_id}")
     return True
+
+
+def _reload_sources_keeping_open_platform() -> None:
+    open_platform = None
+    if 0 <= config.current_platform < len(config.platforms):
+        open_platform = config.platforms[config.current_platform]
+    load_sources()
+    if open_platform in config.platforms:
+        config.current_platform = config.platforms.index(open_platform)
+        return
+    config.current_platform = 0
+    # The pause menu, or the filter screens it came from, would lead back to the list of a console that is gone
+    if getattr(config, "pause_origin_state", None) != "platform_search":
+        config.pause_origin_state = "platform"
+    if config.previous_menu_state == "game":
+        config.previous_menu_state = "platform"
+    if getattr(config, "global_search_return_state", None) == "game":
+        config.global_search_return_state = "platform"
 
 
 def _is_windows_os() -> bool:
@@ -476,6 +497,7 @@ def _build_filter_menu_entries(context: str) -> list[dict[str, str]]:
     advanced_filter_label = 'Filtrer' if (_ is None or _("filter_advanced") == "filter_advanced") else _("filter_advanced")
     sort_label = 'Trier' if (_ is None or _("web_sort") == "web_sort") else _("web_sort")
     back_label = 'Retour' if (_ is None or _("menu_back") == "menu_back") else _("menu_back")
+    top_games_label = 'Top Games' if (_ is None or _("web_tab_top") == "web_tab_top") else _("web_tab_top")
 
     entries = []
     if context == 'game':
@@ -493,6 +515,10 @@ def _build_filter_menu_entries(context: str) -> list[dict[str, str]]:
                 'label': global_search_label,
             },
             {
+                'key': 'top_games',
+                'label': top_games_label,
+            },
+            {
                 'key': 'global_filter',
                 'label': advanced_filter_label,
             },
@@ -502,6 +528,10 @@ def _build_filter_menu_entries(context: str) -> list[dict[str, str]]:
             {
                 'key': 'global_search',
                 'label': global_search_label,
+            },
+            {
+                'key': 'top_games',
+                'label': top_games_label,
             },
             {
                 'key': 'global_filter',
@@ -570,6 +600,9 @@ VALID_STATES = [
     "filter_priority_config",   # configuration priorité régions pour one-rom-per-game
     "global_sort_menu",         # menu de tri global
     "platform_search",          # recherche globale inter-plateformes
+    "top_systems",              # meilleurs jeux : choix de la console
+    "top_games",                # meilleurs jeux : liste classée
+    "top_options",              # meilleurs jeux : téléchargements d'un jeu
     "platform_folder_config",   # configuration du dossier personnalisé pour une plateforme
     "folder_browser",           # navigateur de dossiers intégré
     "folder_browser_new_folder", # création d'un nouveau dossier
@@ -596,6 +629,18 @@ def should_open_pause_menu(menu_state: str | None) -> bool:
         "screenscraper_input",
         "media_manager",
         "game_info",
+        "language_select",
+        "confirm_exit",
+        "restart_popup",
+        "support_dialog",
+        "filter_platforms",
+        "folder_browser",
+        "folder_browser_new_folder",
+        "extension_warning",
+        "error",
+        "history_error_details",
+        "history_show_folder",
+        "text_file_viewer",
     }
 
 
@@ -1267,9 +1312,16 @@ def _get_global_search_source_items() -> tuple[list[dict], tuple]:
                 for item in source_items
                 if item.get('game_obj') is not None
             }
-            filtered_games = filter_obj.apply_filters(
-                [item.get('game_obj') for item in source_items if item.get('game_obj') is not None]
-            )
+            games_by_platform = {}
+            for item in source_items:
+                if item.get('game_obj') is not None:
+                    games_by_platform.setdefault(item['platform_id'], []).append(item['game_obj'])
+            # One ROM per game must only merge games of the same console
+            filtered_games = [
+                game
+                for games in games_by_platform.values()
+                for game in filter_obj.apply_filters(games)
+            ]
             source_items = [
                 item_by_game[id(game)]
                 for game in filtered_games
@@ -1426,7 +1478,10 @@ def trigger_global_search_download(queue_only: bool = False) -> None:
     if not config.global_search_results:
         return
 
-    result = config.global_search_results[config.global_search_selected]
+    _download_search_result(config.global_search_results[config.global_search_selected], queue_only)
+
+
+def _download_search_result(result: dict, queue_only: bool) -> None:
     url = result.get("url")
     platform = result.get("platform_id")
     game_name = result.get("game_name")
@@ -1468,6 +1523,7 @@ def trigger_global_search_download(queue_only: bool = False) -> None:
         return
 
     start_or_queue_download(url, platform, game_name, pending_download[3], display_name)
+
 
 def handle_controls(event, sources, joystick, screen):
     """Gère un événement clavier/joystick/souris et la répétition automatique.
@@ -1817,6 +1873,9 @@ def handle_controls(event, sources, joystick, screen):
                     config.global_search_selected = max(0, min(config.global_search_selected, len(config.global_search_results) - 1))
                 else:
                     config.global_search_selected = 0
+
+        elif config.menu_state in top_games_screen.STATES:
+            top_games_screen.top_screen.handle_input(event)
 
         # Jeux
         elif config.menu_state == "game":
@@ -2210,7 +2269,7 @@ def handle_controls(event, sources, joystick, screen):
             elif is_input_matched(event, "cancel") or is_input_matched(event, "history"):
                 if config.history and config.current_history_item < len(config.history):
                     entry = config.history[config.current_history_item]
-                    if entry.get("status") in ["Downloading", "Téléchargement", "Extracting", "Seeding"] and is_input_matched(event, "cancel"):
+                    if entry.get("status") in ["Downloading", "Téléchargement", "Seeding"] and is_input_matched(event, "cancel"):
                         config.menu_state = "confirm_cancel_download"
                         config.confirm_cancel_selection = 0
                         config.needs_redraw = True
@@ -2397,7 +2456,7 @@ def handle_controls(event, sources, joystick, screen):
                     # En attente dans la queue
                     options.append("force_download")
                     options.append("remove_from_queue")
-                elif status in ["Downloading", "Téléchargement", "Extracting", "Paused"]:
+                elif status in ["Downloading", "Téléchargement", "Paused"]:
                     # Téléchargement en cours ou en pause - ajouter pause/resume avant cancel
                     options.append("pause_resume_download")
                     options.append("cancel_download")
@@ -2774,8 +2833,8 @@ def handle_controls(event, sources, joystick, screen):
                     if config.history and config.current_history_item < len(config.history):
                         entry = config.history[config.current_history_item]
                         
-                        # Utiliser le chemin réel trouvé (avec ou sans extension)
-                        file_path = getattr(config, 'history_actual_path', None)
+                        # Les correspondances ignorent les tags : ne supprimer que le fichier de ce téléchargement
+                        file_path = file_to_delete(getattr(config, 'history_actual_matches', []), entry)
                         
                         if not file_path:
                             # Fallback si pas trouvé (ne devrait pas arriver)
@@ -3039,13 +3098,10 @@ def handle_controls(event, sources, joystick, screen):
                 selected = options[sel]["key"]
                 if selected == "help":
                     config.previous_menu_state = "pause_controls_menu"
+                    config.controls_help_scroll = 0
                     config.menu_state = "controls_help"
                 elif selected == "remap":
-                    if os.path.exists(config.CONTROLS_CONFIG_PATH):
-                        try:
-                            os.remove(config.CONTROLS_CONFIG_PATH)
-                        except Exception as e:
-                            logger.error(f"Erreur suppression controls_config: {e}")
+                    config.remap_controls = True
                     config.previous_menu_state = "pause_controls_menu"
                     config.menu_state = "controls_mapping"
                 # invert_abxy moved to controls_help submenu (interactive)
@@ -3061,8 +3117,12 @@ def handle_controls(event, sources, joystick, screen):
         
         # Menu Aide Contrôles (affichage interactif du style manette)
         elif config.menu_state == "controls_help":
+            if is_input_matched(event, "up") or is_input_matched(event, "down"):
+                row_step = config.small_font.get_height() + 8
+                config.controls_help_scroll = max(0, getattr(config, 'controls_help_scroll', 0) + (row_step if is_input_matched(event, "down") else -row_step))
+                config.needs_redraw = True
             # Left/Right change controller style immediately
-            if is_input_matched(event, "left") or is_input_matched(event, "right"):
+            elif is_input_matched(event, "left") or is_input_matched(event, "right"):
                 try:
                     from rgsx_settings import set_nintendo_layout, get_nintendo_layout
                     # Toggle style
@@ -3378,7 +3438,7 @@ def handle_controls(event, sources, joystick, screen):
                     try:
                         current = get_show_unsupported_platforms()
                         new_val = set_show_unsupported_platforms(not current)
-                        load_sources()
+                        _reload_sources_keeping_open_platform()
                         config.popup_message = _("menu_show_unsupported_enabled") if new_val else _("menu_show_unsupported_disabled")
                         config.popup_timer = 3000
                         config.needs_redraw = True
@@ -3598,6 +3658,7 @@ def handle_controls(event, sources, joystick, screen):
                 # Option Connection Status
                 elif sel == connection_status_index and is_input_matched(event, "confirm"):
                     start_connection_status_check(force=True)
+                    config.connection_status_scroll = 0
                     config.menu_state = "pause_connection_status"
                     config.needs_redraw = True
                 # Options ScreenScraper account: edit with the virtual keyboard
@@ -3618,7 +3679,11 @@ def handle_controls(event, sources, joystick, screen):
                 config.needs_redraw = True
 
         elif config.menu_state == "pause_connection_status":
-            if is_input_matched(event, "cancel") or is_input_matched(event, "confirm") or is_input_matched(event, "start"):
+            if is_input_matched(event, "up") or is_input_matched(event, "down"):
+                row_step = config.small_font.get_height() + 14
+                config.connection_status_scroll = max(0, getattr(config, 'connection_status_scroll', 0) + (row_step if is_input_matched(event, "down") else -row_step))
+                config.needs_redraw = True
+            elif is_input_matched(event, "cancel") or is_input_matched(event, "confirm") or is_input_matched(event, "start"):
                 config.menu_state = "pause_settings_menu"
                 config.last_state_change_time = pygame.time.get_ticks()
                 config.needs_redraw = True
@@ -4253,7 +4318,7 @@ def handle_controls(event, sources, joystick, screen):
                     config.current_language = lang_code
                     # Afficher un message de confirmation
                     config.menu_state = "restart_popup"
-                    config.popup_message = _("language_changed").format(lang_code)
+                    config.popup_message = _("language_changed").format(get_language_name(lang_code))
                     config.popup_timer = 2000  # 2 secondes
                 else:
                     # Retour au menu pause en cas d'erreur
@@ -4282,6 +4347,8 @@ def handle_controls(event, sources, joystick, screen):
                 if selected_key == 'global_search':
                     config.global_search_return_state = return_state
                     enter_global_search()
+                elif selected_key == 'top_games':
+                    top_games_screen.top_screen.open(return_state)
                 elif selected_key == 'platform_search':
                     config.search_mode = True
                     config.search_query = ""
@@ -4367,7 +4434,7 @@ def handle_controls(event, sources, joystick, screen):
         # Filtrage avancé
         elif config.menu_state == "filter_advanced":
             from game_filters import GameFilters
-            from rgsx_settings import save_game_filters
+            from rgsx_settings import save_game_filters, load_game_filters
             
             # Initialiser le filtre si nécessaire
             if not hasattr(config, 'game_filter_obj'):
@@ -4532,6 +4599,7 @@ def handle_controls(event, sources, joystick, screen):
                     
                     elif button_idx == 2:
                         # Back
+                        config.game_filter_obj.load_from_dict(load_game_filters())
                         scope = getattr(config, 'filter_target_scope', 'local')
                         if scope == 'global':
                             config.menu_state = "filter_menu_choice"
@@ -4543,6 +4611,7 @@ def handle_controls(event, sources, joystick, screen):
                         logger.debug("Retour sans appliquer les filtres")
             
             elif is_input_matched(event, "cancel"):
+                config.game_filter_obj.load_from_dict(load_game_filters())
                 scope = getattr(config, 'filter_target_scope', 'local')
                 if scope == 'global':
                     config.menu_state = "filter_menu_choice"
@@ -4556,7 +4625,7 @@ def handle_controls(event, sources, joystick, screen):
         # Configuration priorité régions
         elif config.menu_state == "filter_priority_config":
             from game_filters import GameFilters
-            from rgsx_settings import save_game_filters
+            from rgsx_settings import save_game_filters, load_game_filters
             
             if not hasattr(config, 'game_filter_obj'):
                 config.game_filter_obj = GameFilters()
@@ -4576,7 +4645,10 @@ def handle_controls(event, sources, joystick, screen):
             elif is_input_matched(event, "confirm"):
                 if config.selected_priority_index >= len(priority_list):
                     # Bouton Back : retour au menu filtrage avancé
-                    save_game_filters(config.game_filter_obj.to_dict())
+                    # Seul l'ordre est validé ici : les régions cochées attendent Apply
+                    saved_filters = load_game_filters()
+                    saved_filters['region_priority'] = priority_list
+                    save_game_filters(saved_filters)
                     config.menu_state = "filter_advanced"
                     config.needs_redraw = True
                     logger.debug("Retour au filtrage avancé")
@@ -4716,7 +4788,7 @@ def handle_controls(event, sources, joystick, screen):
                 hidden_list = sorted({name for name, is_hidden in hidden_map_local.items() if is_hidden}, key=lambda s: str(s).lower())
                 settings_local["hidden_platforms"] = hidden_list
                 save_rgsx_settings(settings_local)
-                load_sources()
+                _reload_sources_keeping_open_platform()
                 try:
                     systems_per_page = config.GRID_COLS * config.GRID_ROWS
                     platform_group_count = len(getattr(config, "platform_groups", []) or config.platforms)
@@ -4834,8 +4906,15 @@ def handle_controls(event, sources, joystick, screen):
                 _apply_filter()
                 config.needs_redraw = True
             elif is_input_matched(event, "cancel"):
-                _show_unsaved_exit_toast()
-                _return_from_filter()
+                # Avec des changements non appliqués, un premier retour avertit, un second pendant le toast les abandonne
+                if getattr(config, 'filter_platforms_dirty', False) and current_time - getattr(config, 'filter_platforms_warned_at', -3000) >= 3000:
+                    config.filter_platforms_warned_at = current_time
+                    _show_unsaved_exit_toast()
+                else:
+                    config.filter_platforms_dirty = False
+                    config.filter_platforms_selection = []
+                    config.filter_platforms_warned_at = -3000
+                    _return_from_filter()
                 config.needs_redraw = True
 
 

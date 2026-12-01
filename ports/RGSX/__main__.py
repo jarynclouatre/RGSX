@@ -82,6 +82,7 @@ from display import (
 from language import _
 from network import is_1fichier_url, check_for_updates, apply_pending_update, cancel_all_downloads, shutdown_downloads, get_network_adapter_status
 from controls import handle_controls, validate_menu_state, process_key_repeats, get_emergency_controls, clear_joystick_repeat_states, start_or_queue_download, should_open_pause_menu, _launch_next_queued_download
+from top_games_screen import STATES as TOP_GAMES_STATES, top_screen
 from controls_mapper import map_controls, draw_controls_mapping, get_actions
 from controls import load_controls_config
 from utils import (
@@ -732,6 +733,8 @@ async def main():
         except Exception as e:
             logger.error(f"Erreur lors du déclenchement du redémarrage planifié: {e}")
 
+        top_screen.update()
+
         # Forcer redraw toutes les 100 ms dans download_progress
         if config.menu_state == "download_progress" and current_time - last_redraw_time >= 100:
             config.needs_redraw = True
@@ -745,6 +748,10 @@ async def main():
                 config.needs_redraw = True
                 last_redraw_time = current_time
                 # logger.debug("Forcing redraw in history state due to active download")
+
+        # Redessiner tant qu'un toast est affiché, sinon il reste à l'écran après sa durée
+        if getattr(config, 'toast_message', ''):
+            config.needs_redraw = True
 
         # Gestion de la fin du popup
         if config.menu_state == "restart_popup" and config.popup_timer > 0:
@@ -950,6 +957,7 @@ async def main():
                 "confirm_cancel_download",
                 "reload_games_data",
                 "reset_settings_confirm",
+                "support_dialog",
                 # Menus historique
                 "history_game_options",
                 "history_show_folder",
@@ -963,6 +971,7 @@ async def main():
                 "filter_priority_config",
                 "global_sort_menu",
                 "platform_search",
+                *TOP_GAMES_STATES,
             }
             if config.menu_state in SIMPLE_HANDLE_STATES:
                 action = handle_controls(event, sources, joystick, screen)
@@ -1213,9 +1222,9 @@ async def main():
                         config.pending_download = None
                         # Afficher un toast au lieu de changer de page
                         if success:
-                            toast_msg = f"[OK] {game_name}\n{_('download_completed') if _ else 'Download completed'}"
+                            toast_msg = f"[OK] {game_name}\n{_('history_status_completed')}"
                         else:
-                            toast_body = message or (_('download_failed') if _ else 'Download failed')
+                            toast_body = message or (_('web_history_status_error'))
                             toast_msg = f"[ERROR] {game_name}\n{toast_body}"
                         show_toast(toast_msg, 3000)
                         config.needs_redraw = True
@@ -1238,7 +1247,7 @@ async def main():
                         config.download_progress.clear()
                         config.pending_download = None
                         # Afficher un toast au lieu de changer de page
-                        toast_body = message or (_('download_failed') if _ else 'Download failed')
+                        toast_body = message or (_('web_history_status_error'))
                         toast_msg = f"[ERROR] {game_name}\n{toast_body}"
                         show_toast(toast_msg, 3000)
                         config.needs_redraw = True
@@ -1276,9 +1285,9 @@ async def main():
                             config.pending_download = None
                             # Afficher un toast au lieu de changer de page
                             if success:
-                                toast_msg = f"[OK] {game_name}\n{_('download_completed') if _ else 'Download completed'}"
+                                toast_msg = f"[OK] {game_name}\n{_('history_status_completed')}"
                             else:
-                                toast_body = message or (_('download_failed') if _ else 'Download failed')
+                                toast_body = message or (_('web_history_status_error'))
                                 toast_msg = f"[ERROR] {game_name}\n{toast_body}"
                             show_toast(toast_msg, 3000)
                             config.needs_redraw = True
@@ -1329,6 +1338,8 @@ async def main():
                 draw_global_search_list(screen)
                 if getattr(config, 'joystick', False) and getattr(config, 'global_search_editing', False):
                     draw_virtual_keyboard(screen)
+            elif config.menu_state in TOP_GAMES_STATES:
+                top_screen.draw(screen)
             elif config.menu_state == "download_progress":
                 draw_progress_screen(screen)
             # État download_result supprimé
@@ -1477,8 +1488,10 @@ async def main():
                 # Vérifier si le fichier de contrôles existe déjà
                 controls_file_exists = os.path.exists(config.CONTROLS_CONFIG_PATH)
                 logger.debug(f"Vérification du fichier controls.json: {controls_file_exists} à {config.CONTROLS_CONFIG_PATH}")
+                remap_requested = getattr(config, "remap_controls", False)
+                config.remap_controls = False
                 
-                if controls_file_exists:
+                if controls_file_exists and not remap_requested:
                     # Si le fichier existe déjà, passer directement à l'état loading
                     config.menu_state = "loading"
                     logger.debug("Fichier controls.json existe déjà, passage direct à l'état loading")
@@ -1496,13 +1509,17 @@ async def main():
                     logger.debug("Interface de mappage des contrôles affichée")
                     
                     # Appeler map_controls pour gérer la configuration
-                    success = map_controls(screen)
+                    success = map_controls(screen, can_cancel=remap_requested)
                     logger.debug(f"map_controls terminé, succès={success}")
                     if success:
                         config.controls_config = load_controls_config()
                         # Toujours passer à l'état loading après la configuration des contrôles
                         config.menu_state = "loading"
                         logger.debug("Passage à l'état loading après mappage")
+                        config.needs_redraw = True
+                    elif success is None:
+                        # Abandon: controls.json reste tel quel
+                        config.menu_state = "pause_controls_menu"
                         config.needs_redraw = True
                     else:
                         config.menu_state = "error"
@@ -1781,7 +1798,7 @@ async def main():
         logger.debug(f"Mise à jour liste des jeux ignorée sur {config.OPERATING_SYSTEM}")
         try:
             result = subprocess.run(["taskkill", "/f", "/im", "emulatorLauncher.exe"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-            result2 = subprocess.run(["taskkill", "/f", "/im", "python.exe"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            result2 = subprocess.run(["taskkill", "/f", "/pid", str(os.getpid())], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
             if getattr(result, "returncode", 1) == 0:
                 logger.debug("Quitté avec succès: emulatorLauncher.exe")
                 print(f"Arret Emulatorlauncher ok")
@@ -1801,9 +1818,12 @@ async def main():
         logger.debug("dArkOS: EmulationStation refresh delegated to RGSX.sh")
     else:
         # Exécuter la mise à jour de la liste des jeux d'EmulationStation UNIQUEMENT sur Batocera
-        resp = requests.get("http://127.0.0.1:1234/reloadgames", timeout=2)
-        content = (resp.text or "").strip()
-        logger.debug(f"Résultat mise à jour liste des jeux: HTTP {resp.status_code} - {content}")
+        try:
+            resp = requests.get("http://127.0.0.1:1234/reloadgames", timeout=2)
+            content = (resp.text or "").strip()
+            logger.debug(f"Résultat mise à jour liste des jeux: HTTP {resp.status_code} - {content}")
+        except requests.RequestException as e:
+            logger.debug(f"EmulationStation ne répond pas, mise à jour de la liste des jeux ignorée: {e}")
         try:
             result2 = subprocess.run(["batocera-es-swissknife", "--emukill"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
             if getattr(result2, "returncode", 1) == 0:
